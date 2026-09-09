@@ -1,343 +1,257 @@
 #!/usr/bin/env python3
-import rclpy
-import time
-from rclpy.node import Node
-from sensor_msgs.msg import Image
-from std_msgs.msg import Header
-from cv_bridge import CvBridge
-import cv2
-import numpy as np
-import torch
-import torch.nn.functional as F
-from PIL import Image as PILImage
-from ultralytics import YOLO
-from torchvision import transforms, models
-from torchvision.transforms import functional as TF
+"""Synchronized RGB/depth perception node."""
+
+import math
+import os
 from pathlib import Path
+import time
+
+import cv2
+from cv_bridge import CvBridge
 from detectionmessage.msg import DetectionMessage, DetectionMessageList
+from message_filters import ApproximateTimeSynchronizer, Subscriber
+import numpy as np
+from PIL import Image as PILImage
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image
 
-
-
-
-# General
-USE_OOD = True  # Which AI to use (True: ResNet18 + Mahalanobis, False: MobileNetV3 classifier only)
-OUTPUT_RGB = True  # If False, skip drawing/publishing annotated RGB
-USE_HALF = False  # Not implemented
-USE_QUANTIZED = False  # Use quantized model
-MIN_CONFIDENCE = 0.9
-
-# Segmentation
-DEPTH_EXPECTED_SHAPE = (384, 640)
-MIN_BOX_SIZE = 10
-YOLO_WEIGHTS = "/some-path/segmentation.pt"
-
-# OOD / classifier config
-OOD_THRESHOLD = 7.5
-OOD_CLASS_MEANS = Path("/some-path/class_means.npy")
-OOD_PRECISION = Path("/some-path/precision.npy")
-OOD_EMBED_DIM = 128
-
-OOD_WEIGHTS = Path("/some-path/resnet_best.pth")  # ResNet18
-OOD_WEIGHTS_QUANT = Path("/some-path/resnet_quantized.pth")
-
-CLS_WEIGHTS = Path("/some-path/mobile_best.pth")  # MobileNetV3
-CLS_WEIGHTS_QUANT = Path("/some-path/mobile_quantized.pth")
-
-OOD_CLASS_NAMES = ["east", "green", "north", "red", "south", "west"]
-CLS_CLASS_NAMES = ["east", "green", "north", "obstacle", "red", "south", "west"]
-CLS_TO_IDX = [4,1,2,6,0,3,5]
-
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-IMG_SIZE = 224 if USE_OOD else 160
-    
-class PadToSquare:
-    def __init__(self, fill=0):
-        self.fill = fill
-
-    def __call__(self, img):
-        w, h = img.size
-        if w == h:
-            return img
-        size = max(w, h)
-        pad_w = size - w
-        pad_h = size - h
-        left = pad_w // 2
-        right = pad_w - left
-        top = pad_h // 2
-        bottom = pad_h - top
-        return TF.pad(img, (left, top, right, bottom), fill=self.fill)
-
-class FastOODNet(torch.nn.Module):
-    def __init__(self, num_classes=2, embed_dim=128):
-        super().__init__()
-        backbone = models.resnet18(weights=None)
-        self.backbone = torch.nn.Sequential(*list(backbone.children())[:-1])
-        self.proj = torch.nn.Linear(512, embed_dim)
-        self.classifier = torch.nn.Linear(embed_dim, num_classes)
-
-    def forward(self, x, return_features=False):
-        f = self.backbone(x).flatten(1)
-        z = self.proj(f)
-        logits = self.classifier(z)
-        if return_features:
-            return logits, z
-        return logits
-
-
-class MobileNetClassifier(torch.nn.Module):
-    def __init__(self, num_classes):
-        super().__init__()
-        backbone = models.mobilenet_v3_small(weights=None)
-        self.features = backbone.features
-        self.pool = backbone.avgpool
-        in_dim = backbone.classifier[0].in_features  # 576
-        self.classifier = torch.nn.Linear(in_dim, num_classes)
-
-    def forward(self, x):
-        f = self.features(x)
-        f = self.pool(f).flatten(1)
-        logits = self.classifier(f)
-        return logits
-
-
-def build_transform():
-    return transforms.Compose(
-        [
-            PadToSquare(),
-            transforms.Resize((IMG_SIZE, IMG_SIZE)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ]
-    )
-
-def mahalanobis_batch(features: np.ndarray, class_means: dict, precision: np.ndarray):
-    dists = []
-    for m in class_means.values():
-        diff = features - m
-        d = np.sqrt(np.sum(diff * diff * precision, axis=1))
-        dists.append(d)
-    return np.stack(dists, axis=1)
+from py_aiproc.model_runtime import PerceptionModels
+from py_aiproc.perception_core import (
+    MetricDetection,
+    bearing_from_pixel,
+    depth_to_meters,
+    encode_depth_for_segmentation,
+    estimate_mask_range,
+    polygon_bounds,
+)
 
 
 class AiRunner(Node):
     def __init__(self):
         super().__init__("ai_publisher")
+        default_model_dir = os.environ.get("BOAT_MODEL_DIR", "")
+        self.declare_parameter("model_dir", default_model_dir)
+        self.declare_parameter("rgb_topic", "rgb")
+        self.declare_parameter("depth_topic", "depth")
+        self.declare_parameter("output_topic", "ai_output")
+        self.declare_parameter("annotated_topic", "ai_rgb_output")
+        self.declare_parameter("device", "auto")
+        self.declare_parameter("use_ood", True)
+        self.declare_parameter("use_quantized", False)
+        self.declare_parameter("output_annotated_rgb", True)
+        self.declare_parameter("minimum_confidence", 0.9)
+        self.declare_parameter("ood_threshold", 7.5)
+        self.declare_parameter("minimum_box_size_px", 10)
+        self.declare_parameter("horizontal_fov_deg", 90.0)
+        self.declare_parameter("mono8_meters_per_unit", 0.125)
+        self.declare_parameter("uint16_meters_per_unit", 0.001)
+        self.declare_parameter("segmentation_meters_per_unit", 0.125)
+        self.declare_parameter("range_percentile", 40.0)
+        self.declare_parameter("minimum_range_m", 0.05)
+        self.declare_parameter("maximum_range_m", 100.0)
+        self.declare_parameter("sync_queue_size", 5)
+        self.declare_parameter("sync_slop_seconds", 0.08)
 
-        self.rgb_subscription = self.create_subscription(Image, "rgb", self.rgb_callback, 10)
-        self.dep_subscription = self.create_subscription(Image, "depth", self.dep_callback, 10)
-        self.publisher = self.create_publisher(DetectionMessageList, "ai_output", 10)
-        self.im_publisher = self.create_publisher(Image, "ai_rgb_output", 10)
-
-        self.rgb_image = None
-        self.dep_image = None
-        self.is_running = False
-
+        model_dir = self.get_parameter("model_dir").value
+        if not model_dir:
+            raise RuntimeError(
+                "model_dir is required; pass --ros-args -p model_dir:=/path/to/models "
+                "or set BOAT_MODEL_DIR"
+            )
         self.bridge = CvBridge()
-        self.get_logger().info("AI Publisher Node has been started.")
+        self.processing = False
+        self.output_annotated = self.get_parameter("output_annotated_rgb").value
+        self.minimum_box_size = self.get_parameter("minimum_box_size_px").value
+        self.horizontal_fov_rad = math.radians(
+            self.get_parameter("horizontal_fov_deg").value
+        )
+        self.mono8_scale = self.get_parameter("mono8_meters_per_unit").value
+        self.uint16_scale = self.get_parameter("uint16_meters_per_unit").value
+        self.segmentation_scale = self.get_parameter(
+            "segmentation_meters_per_unit"
+        ).value
+        self.range_percentile = self.get_parameter("range_percentile").value
+        self.minimum_range = self.get_parameter("minimum_range_m").value
+        self.maximum_range = self.get_parameter("maximum_range_m").value
 
-        self.yolo = YOLO(YOLO_WEIGHTS)
+        self.models = PerceptionModels(
+            Path(model_dir),
+            use_ood=self.get_parameter("use_ood").value,
+            use_quantized=self.get_parameter("use_quantized").value,
+            ood_threshold=self.get_parameter("ood_threshold").value,
+            minimum_confidence=self.get_parameter("minimum_confidence").value,
+            device=self.get_parameter("device").value,
+        )
+        self.detection_publisher = self.create_publisher(
+            DetectionMessageList, self.get_parameter("output_topic").value, 10
+        )
+        self.image_publisher = self.create_publisher(
+            Image, self.get_parameter("annotated_topic").value, 10
+        )
+        self.rgb_subscriber = Subscriber(
+            self,
+            Image,
+            self.get_parameter("rgb_topic").value,
+            qos_profile=qos_profile_sensor_data,
+        )
+        self.depth_subscriber = Subscriber(
+            self,
+            Image,
+            self.get_parameter("depth_topic").value,
+            qos_profile=qos_profile_sensor_data,
+        )
+        self.synchronizer = ApproximateTimeSynchronizer(
+            [self.rgb_subscriber, self.depth_subscriber],
+            queue_size=self.get_parameter("sync_queue_size").value,
+            slop=self.get_parameter("sync_slop_seconds").value,
+        )
+        self.synchronizer.registerCallback(self.synchronized_callback)
+        self.get_logger().info(
+            f"Perception ready on {self.models.device}; models={Path(model_dir).resolve()}"
+        )
 
-        self.transform = build_transform()
-        if USE_OOD:
-            ood_path = OOD_WEIGHTS_QUANT if USE_QUANTIZED else OOD_WEIGHTS
-            ood_state = torch.load(ood_path, map_location="cpu")
-            
-            self.ood_model = FastOODNet(num_classes=len(OOD_CLASS_NAMES), embed_dim=OOD_EMBED_DIM)
-            if USE_QUANTIZED:
-                import torch.quantization as tq
-                self.ood_model = tq.quantize_dynamic(self.ood_model, {torch.nn.Linear}, dtype=torch.qint8)   
-                
-            self.ood_model.load_state_dict(ood_state, strict=True)
-            self.ood_model.to(DEVICE).eval()
-            self.class_names = OOD_CLASS_NAMES
-            self.class_means = np.load(OOD_CLASS_MEANS, allow_pickle=True).item()
-            self.precision = np.load(OOD_PRECISION)
-            self.threshold = float(OOD_THRESHOLD)
-        else:
-            cls_state = torch.load(CLS_WEIGHTS, map_location="cpu")
-            self.ood_model = MobileNetClassifier(num_classes=len(CLS_CLASS_NAMES))
-            if USE_QUANTIZED:
-                import torch.quantization as tq
-                self.ood_model = tq.quantize_dynamic(self.ood_model, {torch.nn.Linear}, dtype=torch.qint8)   
-                
-            self.ood_model.load_state_dict(cls_state["model_state"], strict=True)
-            self.ood_model.to(DEVICE).eval()
-            self.class_names = CLS_CLASS_NAMES
-            self.class_means = None
-            self.precision = None
-            self.threshold = None
- 
-    def rgb_callback(self, msg):
-        if self.is_running:
+    def synchronized_callback(self, rgb_message, depth_message):
+        if self.processing:
+            self.get_logger().warning("Dropping synchronized frame while inference is busy")
             return
-        self.rgb_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
-        self.try_run_ai()
+        self.processing = True
+        started = time.monotonic()
+        try:
+            rgb = self.bridge.imgmsg_to_cv2(rgb_message, desired_encoding="bgr8")
+            raw_depth = self.bridge.imgmsg_to_cv2(
+                depth_message, desired_encoding="passthrough"
+            )
+            if raw_depth.ndim == 3:
+                raw_depth = raw_depth[:, :, 0]
+            depth_m = depth_to_meters(
+                raw_depth,
+                depth_message.encoding,
+                mono8_meters_per_unit=self.mono8_scale,
+                uint16_meters_per_unit=self.uint16_scale,
+            )
+            detections, annotated = self.run_inference(rgb, depth_m)
+            output = DetectionMessageList()
+            output.header = rgb_message.header
+            for item in detections:
+                message = DetectionMessage()
+                message.class_id = item.class_id
+                message.class_name = item.class_name
+                message.confidence = item.confidence
+                message.x_min = item.x_min
+                message.y_min = item.y_min
+                message.x_max = item.x_max
+                message.y_max = item.y_max
+                message.bearing_rad = item.bearing_rad
+                message.range_m = item.range_m
+                output.detections.append(message)
+            self.detection_publisher.publish(output)
+            if self.output_annotated:
+                image_message = self.bridge.cv2_to_imgmsg(annotated, encoding="bgr8")
+                image_message.header = rgb_message.header
+                self.image_publisher.publish(image_message)
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self.get_logger().debug(
+                f"Published {len(detections)} detections in {elapsed_ms:.1f} ms"
+            )
+        except Exception as error:  # keep the ROS process alive after a bad frame
+            self.get_logger().error(f"Perception frame failed: {error}")
+        finally:
+            self.processing = False
 
-    def dep_callback(self, msg):
-        if self.is_running:
-            return
-        dep = self.bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
-        if dep.ndim == 3:
-            dep = cv2.cvtColor(dep, cv2.COLOR_BGR2GRAY)
-        if dep.dtype != np.uint8:
-            dep = dep.astype(np.uint8)
-        self.dep_image = dep
-        self.try_run_ai()
+    def run_inference(self, rgb, depth_m):
+        height, width = rgb.shape[:2]
+        resized_depth = cv2.resize(
+            depth_m, (width, height), interpolation=cv2.INTER_NEAREST
+        )
+        depth_codes = encode_depth_for_segmentation(
+            resized_depth, meters_per_unit=self.segmentation_scale
+        )
+        segmentation = self.models.segment(cv2.cvtColor(depth_codes, cv2.COLOR_GRAY2BGR))
+        annotated = rgb.copy()
+        if segmentation.masks is None:
+            return [], annotated
 
-    def try_run_ai(self):
-        if self.rgb_image is None or self.dep_image is None:
-            return
-        self.is_running = True
-        results, outimg = self.run_ai2(self.rgb_image, self.dep_image)
-        current_time = self.get_clock().now()
-        header = Header()
-        header.stamp = current_time.to_msg()
-        header.frame_id = "ai_link"
-
-        detections = DetectionMessageList()
-        for result in results:
-            detection = DetectionMessage()
-            detection.class_id = result[0]
-            detection.class_name = result[1]
-            detection.x_min = result[2]
-            detection.x_max = result[3]
-            detection.depth = float(result[4])
-            detections.messages.append(detection)
-
-        self.publisher.publish(detections)
-        if OUTPUT_RGB:
-            if outimg is not None:
-                ros_image_rgb = self.bridge.cv2_to_imgmsg(outimg, encoding="bgr8")
-            else:
-                ros_image_rgb = self.bridge.cv2_to_imgmsg(self.rgb_image, encoding="bgr8")
-            ros_image_rgb.header = header
-            self.im_publisher.publish(ros_image_rgb)
-        self.rgb_image = None
-        self.dep_image = None
-        self.is_running = False
-
-    def run_ai2(self, rgb_image, dep_image):
-        t0 = time.time()
-        img_h, img_w = rgb_image.shape[:2]
-        dep_up = cv2.resize(dep_image, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
-        dep_bgr = cv2.cvtColor(dep_up, cv2.COLOR_GRAY2BGR)
-        results = self.yolo.predict(dep_bgr, verbose=False)
-        t_depth = time.time()
-
-        vis = rgb_image.copy() if OUTPUT_RGB else None
-        if results[0].masks is None or len(results[0].masks) == 0:
-            return [], vis
-
-        mask_polys = results[0].masks.xy
-        det_info = []
-        crops = []
-        metas = []
-        dep_for_depth = dep_up  # match RGB resolution for depth sampling
-
-        for poly in mask_polys:
-            if poly is None or len(poly) < 3:
+        candidates = []
+        pil_crops = []
+        for raw_polygon in segmentation.masks.xy:
+            try:
+                bounds = polygon_bounds(raw_polygon, width, height)
+            except ValueError:
                 continue
-
-            poly = np.array(poly, dtype=np.float32)
-            poly[:, 0] = np.clip(poly[:, 0], 0, img_w - 1)
-            poly[:, 1] = np.clip(poly[:, 1], 0, img_h - 1)
-
-            x1 = int(np.floor(poly[:, 0].min()))
-            y1 = int(np.floor(poly[:, 1].min()))
-            x2 = int(np.ceil(poly[:, 0].max()))
-            y2 = int(np.ceil(poly[:, 1].max()))
-            if x2 - x1 < MIN_BOX_SIZE or y2 - y1 < MIN_BOX_SIZE:
+            x_min, y_min, x_max, y_max = bounds
+            if (
+                x_max - x_min < self.minimum_box_size
+                or y_max - y_min < self.minimum_box_size
+            ):
                 continue
-            
-            crop = rgb_image[y1:y2, x1:x2]
-            crop_h, crop_w = crop.shape[:2]
-            if crop_h == 0 or crop_w == 0:
-                continue
+            polygon = np.rint(raw_polygon).astype(np.int32)
+            polygon[:, 0] = np.clip(polygon[:, 0], 0, width - 1)
+            polygon[:, 1] = np.clip(polygon[:, 1], 0, height - 1)
+            full_mask = np.zeros((height, width), dtype=np.uint8)
+            cv2.fillPoly(full_mask, [polygon], 255)
+            crop = rgb[y_min:y_max, x_min:x_max]
+            crop_mask = full_mask[y_min:y_max, x_min:x_max]
+            masked_crop = cv2.bitwise_and(crop, crop, mask=crop_mask)
+            pil_crops.append(
+                PILImage.fromarray(cv2.cvtColor(masked_crop, cv2.COLOR_BGR2RGB))
+            )
+            candidates.append((bounds, full_mask.astype(bool)))
 
-            pts = np.round(poly).astype(np.int32)
-            pts[:, 0] = np.clip(pts[:, 0] - x1, 0, crop_w - 1)
-            pts[:, 1] = np.clip(pts[:, 1] - y1, 0, crop_h - 1)
-            pts = pts.reshape((-1, 1, 2))
-
-            mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
-            cv2.fillPoly(mask, [pts], 255)
-            masked_crop = cv2.bitwise_and(crop, crop, mask=mask)
-
-            crop_pil = PILImage.fromarray(cv2.cvtColor(masked_crop, cv2.COLOR_BGR2RGB))
-            tensor = self.transform(crop_pil)
-            crops.append(tensor)
-            metas.append((x1, y1, x2, y2, poly.copy()))
-
-        if not crops:
-            return [], vis
-
-        inputs = torch.stack(crops).to(DEVICE)
-        if USE_QUANTIZED:
-            inputs = inputs.float()
-        t_prep = time.time()
-        with torch.no_grad():
-            if USE_OOD:
-                logits, feats = self.ood_model(inputs, return_features=True)
-                probs = F.softmax(logits, dim=1)
-                dists = mahalanobis_batch(feats.cpu().numpy(), self.class_means, self.precision)
-                min_dists = dists.min(axis=1)
-                best_conf, best_idx = probs.max(dim=1)
-            else:
-                logits = self.ood_model(inputs)
-                probs = F.softmax(logits, dim=1)
-                min_dists = None
-                best_conf, best_idx = probs.max(dim=1)
-        t_rgb = time.time()
-
-        for i, (x1, y1, x2, y2, poly) in enumerate(metas):
-            conf = float(best_conf[i].item())
-            idx = int(best_idx[i].item())
-            label = self.class_names[idx] if 0 <= idx < len(self.class_names) else str(idx)
-
-            if USE_OOD:
-                if min_dists[i] > self.threshold or conf < MIN_CONFIDENCE:
-                    label = "obstacle"
-                    idx = 6
-            else:
-                if conf < MIN_CONFIDENCE:
-                    label = "obstacle"
-                    idx = 6
-                idx = CLS_TO_IDX[idx]
-
-            if OUTPUT_RGB:
-                color = (0, 255, 0) if label != "obstacle" else (0, 0, 255)
-                cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(vis, f"{label} {conf:.2f}", (x1, y1 - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-
-            # depth estimate from mask region (nearest-ish)
-            pts_rescaled = np.round(poly).astype(np.int32)
-            mask_depth = np.zeros(dep_for_depth.shape[:2], dtype=np.uint8)
-            cv2.fillPoly(mask_depth, [pts_rescaled], 255)
-            depth_values = dep_for_depth[mask_depth.astype(bool)]
-            if depth_values.size > 0:
-                avg_depth = round(float(np.percentile(depth_values, 40)) * 0.25, 1)
-            else:
-                avg_depth = 1000
-
-            det_info.append([idx, label, int(x1), int(x2), float(avg_depth)])
-        t_depthc = time.time()
-        if OUTPUT_RGB and vis is not None:
-            txt = f"depth:{(t_depth - t0)*1000:.1f}ms  prep:{(t_prep - t_depth)*1000:.1f}ms  rgb:{(t_rgb - t_prep)*1000:.1f}ms calc:{(t_depthc - t_rgb)*1000:.1f}ms"
-            cv2.putText(vis, txt, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 0, 0), 2, cv2.LINE_AA)
-
-        return det_info, vis
+        classifications = self.models.classify(pil_crops)
+        detections = []
+        for ((x_min, y_min, x_max, y_max), mask), classification in zip(
+            candidates, classifications
+        ):
+            class_id, label, confidence = classification
+            center_x = (x_min + x_max - 1) / 2.0
+            range_m = estimate_mask_range(
+                resized_depth,
+                mask,
+                percentile=self.range_percentile,
+                minimum_range_m=self.minimum_range,
+                maximum_range_m=self.maximum_range,
+            )
+            detection = MetricDetection(
+                class_id=class_id,
+                class_name=label,
+                confidence=confidence,
+                x_min=x_min,
+                y_min=y_min,
+                x_max=x_max,
+                y_max=y_max,
+                bearing_rad=bearing_from_pixel(
+                    center_x, width, self.horizontal_fov_rad
+                ),
+                range_m=range_m,
+            )
+            detections.append(detection)
+            color = (0, 0, 255) if label == "obstacle" else (0, 255, 0)
+            cv2.rectangle(annotated, (x_min, y_min), (x_max, y_max), color, 2)
+            cv2.putText(
+                annotated,
+                f"{label} {confidence:.2f} {range_m:.1f}m",
+                (x_min, max(15, y_min - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                color,
+                2,
+            )
+        return detections, annotated
 
 
 def main(args=None):
     rclpy.init(args=args)
-    node = AiRunner()
+    node = None
     try:
+        node = AiRunner()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        node.destroy_node()
+        if node is not None:
+            node.destroy_node()
         rclpy.shutdown()
 
 

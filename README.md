@@ -3,9 +3,10 @@
 ROS 2 perception, guidance, and control software for the RTU autonomous
 surface vessel being developed for the 2027 Njord Challenge.
 
-This repository is an active prototype. The guidance core has automated tests,
-but the complete Unity-to-ROS-to-ArduPilot system has not yet been integrated or
-approved for unattended operation on the physical vessel.
+This repository is an active prototype. The guidance and metric-perception
+cores have automated tests, but the complete Unity-to-ROS-to-ArduPilot system
+has not yet been integrated or approved for unattended operation on the
+physical vessel.
 
 ## Repository layout
 
@@ -16,8 +17,7 @@ boat-autonomy/
 │   ├── boat_control/       Tested waypoint guidance and its ROS 2 adapter
 │   ├── detectionmessage/   Custom perception message definitions
 │   ├── py_aiproc/          YOLO segmentation and object classification
-│   ├── py_fakedata/        Recorded RGB/depth publisher for development
-│   └── py_detectionmessage Legacy duplicate; scheduled for removal
+│   └── py_fakedata/        Recorded RGB/depth publisher for development
 └── requirements.txt        Non-ROS Python dependencies
 ```
 
@@ -52,6 +52,7 @@ sudo apt install \
   python3-venv \
   ros-humble-cv-bridge \
   ros-humble-geometry-msgs \
+  ros-humble-message-filters \
   ros-humble-nav-msgs \
   ros-humble-std-msgs
 ```
@@ -115,9 +116,42 @@ colcon test-result --verbose
 The guidance core can also be tested without ROS:
 
 ```bash
-cd src/boat_control
-PYTHONPATH=. python -m unittest discover -s test -v
+PYTHONPATH=src/boat_control python -m unittest discover -s src/boat_control/test -p 'test_*.py' -v
+PYTHONPATH=src/py_aiproc python -m unittest discover -s src/py_aiproc/test -p 'test_perception_core.py' -v
 ```
+
+These two suites run on macOS as well as Ubuntu. GitHub Actions runs them on
+every push and pull request.
+
+## MacBook development
+
+The M3 MacBook is suitable for offline model checks, algorithm development,
+recorded-data analysis, and the ROS-independent unit tests. Create a normal
+Python virtual environment and install the repository requirements:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install -r requirements.txt
+```
+
+Verify that PyTorch sees Apple Metal acceleration:
+
+```bash
+python -c "import torch; print(torch.__version__, torch.backends.mps.is_available())"
+```
+
+Then load the real segmentation and OOD models and execute a synthetic frame:
+
+```bash
+PYTHONPATH=src/py_aiproc python tools/smoke_test_models.py --model-dir models
+```
+
+The script automatically selects MPS when available. ROS 2 Humble itself is
+still targeted at Ubuntu 22.04, so run the complete ROS graph on the Ubuntu/GTX
+1050 Ti computer or in an Ubuntu environment; use the Mac for the portable
+parts above.
 
 ## ROS interfaces
 
@@ -133,9 +167,32 @@ It publishes:
 - `ai_output` (`detectionmessage/msg/DetectionMessageList`)
 - `ai_rgb_output` (`sensor_msgs/msg/Image`)
 
-The current perception node still has placeholder model paths and does not
-synchronize RGB and depth frames. It must be corrected before its distances are
-used for vessel control.
+RGB and depth are paired by timestamp. Depth is converted to metres before
+range estimation; `32FC1`, `16UC1`/`mono16`, and legacy scaled `mono8` inputs
+are supported. Each output contains the source header, class and confidence,
+full bounding box, camera-relative bearing in radians, and range in metres.
+
+Start perception after building the ROS workspace:
+
+```bash
+ros2 launch py_aiproc perception.launch.py model_dir:="$PWD/models"
+```
+
+Camera FOV, depth scales, topics, confidence, range filtering, model type, and
+device selection are parameters in `src/py_aiproc/config/perception.yaml`.
+Confirm the actual camera horizontal FOV and depth encoding before trusting
+range or bearing outputs.
+
+To replay a folder pair whose RGB and depth files have matching basenames:
+
+```bash
+ros2 run py_fakedata fake --ros-args \
+  -p rgb_folder:=/path/to/RGB \
+  -p depth_folder:=/path/to/DEPTH \
+  -p rate_hz:=10.0
+```
+
+The replay node reads depth unchanged and gives both images the same timestamp.
 
 ### Waypoint guidance
 
@@ -184,13 +241,12 @@ Commit the generated `.gitattributes` file with the repository.
 
 Before an end-to-end simulation can run, the project still needs:
 
-1. configurable model and input-data paths;
-2. timestamp-synchronized RGB/depth processing with preserved metric units;
-3. a Unity bridge publishing camera data and boat odometry;
-4. a Unity subscriber applying `/boat/cmd_vel_autonomy` to the simulated boat;
-5. a state estimator and mission manager;
-6. a safety supervisor and ArduPilot/MAVLink adapter;
-7. recorded-data, simulator, hardware-in-loop, and water-test acceptance tests.
+1. validation of the existing model artifacts against representative recordings;
+2. a Unity bridge publishing camera data and boat odometry;
+3. a Unity subscriber applying `/boat/cmd_vel_autonomy` to the simulated boat;
+4. a state estimator and mission manager;
+5. a safety supervisor and ArduPilot/MAVLink adapter;
+6. recorded-data, simulator, hardware-in-loop, and water-test acceptance tests.
 
 ## Safety
 

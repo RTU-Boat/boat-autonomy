@@ -1,0 +1,21 @@
+name: Offline tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m pip install "numpy>=1.24,<2.0"
+      - name: Guidance tests
+        run: PYTHONPATH=src/boat_control python -m unittest discover -s src/boat_control/test -p 'test_*.py' -v
+      - name: Perception-core tests
+        run: PYTHONPATH=src/py_aiproc python -m unittest discover -s src/py_aiproc/test -p 'test_perception_core.py' -v
+      - name: Syntax check
+        run: python -m compileall -q src tools

@@ -1,5 +1,9 @@
 int32 class_id
 string class_name
+float32 confidence
 uint16 x_min
+uint16 y_min
 uint16 x_max
-float32 depth
+uint16 y_max
+float32 bearing_rad
+float32 range_m

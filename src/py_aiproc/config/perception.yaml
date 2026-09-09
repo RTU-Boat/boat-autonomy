@@ -1,0 +1,23 @@
+ai_publisher:
+  ros__parameters:
+    model_dir: ""
+    rgb_topic: rgb
+    depth_topic: depth
+    output_topic: ai_output
+    annotated_topic: ai_rgb_output
+    device: auto
+    use_ood: true
+    use_quantized: false
+    output_annotated_rgb: true
+    minimum_confidence: 0.9
+    ood_threshold: 7.5
+    minimum_box_size_px: 10
+    horizontal_fov_deg: 90.0
+    mono8_meters_per_unit: 0.125
+    uint16_meters_per_unit: 0.001
+    segmentation_meters_per_unit: 0.125
+    range_percentile: 40.0
+    minimum_range_m: 0.05
+    maximum_range_m: 100.0
+    sync_queue_size: 5
+    sync_slop_seconds: 0.08

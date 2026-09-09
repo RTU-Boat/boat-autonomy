@@ -1,1 +1,2 @@
-DetectionMessage[] messages
+std_msgs/Header header
+DetectionMessage[] detections

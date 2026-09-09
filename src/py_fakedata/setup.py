@@ -13,10 +13,10 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='user',
-    maintainer_email='user@todo.todo',
-    description='TODO: Package description',
-    license='TODO: License declaration',
+    maintainer='RTU Boat Team',
+    maintainer_email='maintainer@example.com',
+    description='Recorded synchronized RGB and depth publisher for development.',
+    license='Proprietary',
     extras_require={
         'test': [
             'pytest',
