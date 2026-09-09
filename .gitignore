@@ -1,0 +1,48 @@
+# macOS and Windows metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ROS 2 / colcon outputs
+build/
+install/
+log/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Runtime output and ML experiments
+runs/
+outputs/
+*.log
+
+# Large recorded sensor data is stored outside Git or through release storage
+*.bag
+*.db3
+*.mcap
+*.svo
+*.svo2
+
+# Local datasets and machine-specific configuration
+datasets/
+data/
+config/local/
+.env
+.env.*
+!.env.example
