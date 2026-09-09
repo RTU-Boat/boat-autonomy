@@ -1,0 +1,11 @@
+waypoint_controller:
+  ros__parameters:
+    control_rate_hz: 10.0
+    acceptance_radius_m: 1.0
+    slowdown_radius_m: 6.0
+    max_surge_mps: 1.2
+    min_surge_mps: 0.15
+    max_yaw_rate_rps: 0.8
+    heading_kp: 1.4
+    stop_turn_error_deg: 70.0
+    max_pose_age_s: 0.5
