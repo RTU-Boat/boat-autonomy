@@ -180,14 +180,29 @@ class SafetyGate:
         now_s: float,
         pose_received_s: Optional[float],
     ) -> GuidanceCommand:
-        if not autonomy_enabled:
-            return GuidanceCommand.stopped("autonomy_disabled")
-        if not mission_loaded:
-            return GuidanceCommand.stopped("no_mission")
-        if pose_received_s is None:
-            return GuidanceCommand.stopped("no_pose")
+        reason = self.stop_reason(
+            autonomy_enabled=autonomy_enabled,
+            mission_loaded=mission_loaded,
+            now_s=now_s,
+            pose_received_s=pose_received_s,
+        )
+        return GuidanceCommand.stopped(reason) if reason else command
 
+    def stop_reason(
+        self,
+        *,
+        autonomy_enabled: bool,
+        mission_loaded: bool,
+        now_s: float,
+        pose_received_s: Optional[float],
+    ) -> Optional[str]:
+        if not autonomy_enabled:
+            return "autonomy_disabled"
+        if not mission_loaded:
+            return "no_mission"
+        if pose_received_s is None:
+            return "no_pose"
         age_s = now_s - pose_received_s
         if age_s < 0.0 or age_s > self.max_pose_age_s:
-            return GuidanceCommand.stopped("stale_pose")
-        return command
+            return "stale_pose"
+        return None

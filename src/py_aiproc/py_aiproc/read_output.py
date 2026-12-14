@@ -41,6 +41,8 @@ class RadarSubscriber(Node):
         for _,target in enumerate(msg.messages):
             local_x_min = int((target.x_min / 1280) * w)
             local_x_max = int((target.x_max / 1280) * w)
+            if not np.isfinite(target.depth):
+                continue
             local_y = int((min(target.depth, 14) / 14) * h)
             print_msg += f"[{target.class_id}: {local_y}]     "
             cv2.line(self.img, (local_x_min, h-local_y), (local_x_max, h-local_y), ID_TO_COL[target.class_id], thickness=2)

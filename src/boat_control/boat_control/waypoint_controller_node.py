@@ -110,20 +110,17 @@ class WaypointControllerNode(Node):
             self._publish_stop("autonomy_disabled")
 
     def _tick(self) -> None:
-        # Do not advance mission state while control is disabled or pose is absent.
-        if self._pose is None:
-            raw_command = GuidanceCommand.stopped("no_pose")
-        elif not self._autonomy_enabled:
-            raw_command = GuidanceCommand.stopped("autonomy_disabled")
-        else:
-            raw_command = self._mission.step(self._pose)
-        command = self._safety.apply(
-            raw_command,
+        # Check freshness before stepping because a waypoint step can advance the mission.
+        stop_reason = self._safety.stop_reason(
             autonomy_enabled=self._autonomy_enabled,
             mission_loaded=self._mission.loaded,
             now_s=self._clock_s(),
             pose_received_s=self._pose_received_s,
         )
+        if stop_reason or self._pose is None:
+            command = GuidanceCommand.stopped(stop_reason or "no_pose")
+        else:
+            command = self._mission.step(self._pose)
 
         message = Twist()
         message.linear.x = command.surge_mps
@@ -136,12 +133,11 @@ class WaypointControllerNode(Node):
         self._publish_status(reason)
 
     def _publish_status(self, reason: str) -> None:
-        if reason == self._last_status:
-            return
         message = String()
         message.data = reason
         self._status_publisher.publish(message)
-        self.get_logger().info(f"Autonomy status: {reason}")
+        if reason != self._last_status:
+            self.get_logger().info(f"Autonomy status: {reason}")
         self._last_status = reason
 
 

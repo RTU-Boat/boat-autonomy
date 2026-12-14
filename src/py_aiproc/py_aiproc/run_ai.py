@@ -3,7 +3,10 @@ import rclpy
 import time
 from rclpy.node import Node
 from sensor_msgs.msg import Image
-from std_msgs.msg import Header
+from message_filters import Subscriber, TimeSynchronizer
+import csv
+import math
+from py_aiproc.depth import decode
 from cv_bridge import CvBridge
 import cv2
 import numpy as np
@@ -29,19 +32,19 @@ MIN_CONFIDENCE = 0.9
 # Segmentation
 DEPTH_EXPECTED_SHAPE = (384, 640)
 MIN_BOX_SIZE = 10
-YOLO_WEIGHTS = "/some-path/segmentation.pt"
+YOLO_WEIGHTS = "segmentation.pt"
 
 # OOD / classifier config
 OOD_THRESHOLD = 7.5
-OOD_CLASS_MEANS = Path("/some-path/class_means.npy")
-OOD_PRECISION = Path("/some-path/precision.npy")
+OOD_CLASS_MEANS = Path("class_means.npy")
+OOD_PRECISION = Path("precision.npy")
 OOD_EMBED_DIM = 128
 
-OOD_WEIGHTS = Path("/some-path/resnet_best.pth")  # ResNet18
-OOD_WEIGHTS_QUANT = Path("/some-path/resnet_quantized.pth")
+OOD_WEIGHTS = Path("resnet_best.pth")  # ResNet18
+OOD_WEIGHTS_QUANT = Path("resnet_quantized.pth")
 
-CLS_WEIGHTS = Path("/some-path/mobile_best.pth")  # MobileNetV3
-CLS_WEIGHTS_QUANT = Path("/some-path/mobile_quantized.pth")
+CLS_WEIGHTS = Path("mobile_best.pth")  # MobileNetV3
+CLS_WEIGHTS_QUANT = Path("mobile_quantized.pth")
 
 OOD_CLASS_NAMES = ["east", "green", "north", "red", "south", "west"]
 CLS_CLASS_NAMES = ["east", "green", "north", "obstacle", "red", "south", "west"]
@@ -124,24 +127,31 @@ class AiRunner(Node):
     def __init__(self):
         super().__init__("ai_publisher")
 
-        self.rgb_subscription = self.create_subscription(Image, "rgb", self.rgb_callback, 10)
-        self.dep_subscription = self.create_subscription(Image, "depth", self.dep_callback, 10)
+        self.rgb_subscription = Subscriber(self, Image, "rgb")
+        self.dep_subscription = Subscriber(self, Image, "depth")
+        self.sync = TimeSynchronizer([self.rgb_subscription, self.dep_subscription], 5)
+        self.sync.registerCallback(self.process_pair)
         self.publisher = self.create_publisher(DetectionMessageList, "ai_output", 10)
         self.im_publisher = self.create_publisher(Image, "ai_rgb_output", 10)
-
-        self.rgb_image = None
-        self.dep_image = None
-        self.is_running = False
+        self.model_dir = Path(self.declare_parameter("model_dir", "models").value)
+        self.horizontal_fov = self.declare_parameter("horizontal_fov_deg", 90.0).value
+        if not 0 < self.horizontal_fov < 180:
+            raise ValueError("horizontal_fov_deg must be between 0 and 180")
+        log_path = self.declare_parameter("detections_csv", "").value
+        self.log_file = open(log_path, "x", newline="") if log_path else None
+        if self.log_file:
+            self.log = csv.writer(self.log_file)
+            self.log.writerow(["sec", "nsec", "label", "bearing_rad", "depth_m"])
 
         self.bridge = CvBridge()
         self.get_logger().info("AI Publisher Node has been started.")
 
-        self.yolo = YOLO(YOLO_WEIGHTS)
+        self.yolo = YOLO(str(self.model_dir / YOLO_WEIGHTS))
 
         self.transform = build_transform()
         if USE_OOD:
             ood_path = OOD_WEIGHTS_QUANT if USE_QUANTIZED else OOD_WEIGHTS
-            ood_state = torch.load(ood_path, map_location="cpu")
+            ood_state = torch.load(self.model_dir / ood_path, map_location="cpu")
             
             self.ood_model = FastOODNet(num_classes=len(OOD_CLASS_NAMES), embed_dim=OOD_EMBED_DIM)
             if USE_QUANTIZED:
@@ -151,11 +161,11 @@ class AiRunner(Node):
             self.ood_model.load_state_dict(ood_state, strict=True)
             self.ood_model.to(DEVICE).eval()
             self.class_names = OOD_CLASS_NAMES
-            self.class_means = np.load(OOD_CLASS_MEANS, allow_pickle=True).item()
-            self.precision = np.load(OOD_PRECISION)
+            self.class_means = np.load(self.model_dir / OOD_CLASS_MEANS, allow_pickle=True).item()
+            self.precision = np.load(self.model_dir / OOD_PRECISION)
             self.threshold = float(OOD_THRESHOLD)
         else:
-            cls_state = torch.load(CLS_WEIGHTS, map_location="cpu")
+            cls_state = torch.load(self.model_dir / CLS_WEIGHTS, map_location="cpu")
             self.ood_model = MobileNetClassifier(num_classes=len(CLS_CLASS_NAMES))
             if USE_QUANTIZED:
                 import torch.quantization as tq
@@ -168,32 +178,27 @@ class AiRunner(Node):
             self.precision = None
             self.threshold = None
  
-    def rgb_callback(self, msg):
-        if self.is_running:
+    def process_pair(self, rgb_msg, depth_msg):
+        if rgb_msg.header.frame_id != depth_msg.header.frame_id:
+            self.get_logger().error("RGB and aligned depth frame IDs differ")
             return
-        self.rgb_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
-        self.try_run_ai()
-
-    def dep_callback(self, msg):
-        if self.is_running:
+        rgb = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="bgr8")
+        raw = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding="passthrough")
+        try:
+            segmentation, metres = decode(raw, depth_msg.encoding)
+        except ValueError as exc:
+            self.get_logger().error(str(exc))
             return
-        dep = self.bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
-        if dep.ndim == 3:
-            dep = cv2.cvtColor(dep, cv2.COLOR_BGR2GRAY)
-        if dep.dtype != np.uint8:
-            dep = dep.astype(np.uint8)
-        self.dep_image = dep
-        self.try_run_ai()
-
-    def try_run_ai(self):
-        if self.rgb_image is None or self.dep_image is None:
-            return
-        self.is_running = True
-        results, outimg = self.run_ai2(self.rgb_image, self.dep_image)
-        current_time = self.get_clock().now()
-        header = Header()
-        header.stamp = current_time.to_msg()
-        header.frame_id = "ai_link"
+        results, outimg = self.run_ai2(rgb, segmentation, metres)
+        header = rgb_msg.header
+        if self.log_file:
+            stamp = (header.stamp.sec, header.stamp.nanosec)
+            self.log.writerow([*stamp, "frame", "", ""])
+            fx = rgb.shape[1] / (2 * math.tan(math.radians(self.horizontal_fov) / 2))
+            for _, label, x1, x2, depth in results:
+                bearing = math.atan(((x1 + x2) / 2 - rgb.shape[1] / 2) / fx)
+                self.log.writerow([*stamp, label, bearing, depth])
+            self.log_file.flush()
 
         detections = DetectionMessageList()
         for result in results:
@@ -210,14 +215,16 @@ class AiRunner(Node):
             if outimg is not None:
                 ros_image_rgb = self.bridge.cv2_to_imgmsg(outimg, encoding="bgr8")
             else:
-                ros_image_rgb = self.bridge.cv2_to_imgmsg(self.rgb_image, encoding="bgr8")
+                ros_image_rgb = self.bridge.cv2_to_imgmsg(rgb, encoding="bgr8")
             ros_image_rgb.header = header
             self.im_publisher.publish(ros_image_rgb)
-        self.rgb_image = None
-        self.dep_image = None
-        self.is_running = False
 
-    def run_ai2(self, rgb_image, dep_image):
+    def destroy_node(self):
+        if self.log_file:
+            self.log_file.close()
+        return super().destroy_node()
+
+    def run_ai2(self, rgb_image, dep_image, metres):
         t0 = time.time()
         img_h, img_w = rgb_image.shape[:2]
         dep_up = cv2.resize(dep_image, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
@@ -233,7 +240,7 @@ class AiRunner(Node):
         det_info = []
         crops = []
         metas = []
-        dep_for_depth = dep_up  # match RGB resolution for depth sampling
+        dep_for_depth = cv2.resize(metres, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
 
         for poly in mask_polys:
             if poly is None or len(poly) < 3:
@@ -315,10 +322,11 @@ class AiRunner(Node):
             mask_depth = np.zeros(dep_for_depth.shape[:2], dtype=np.uint8)
             cv2.fillPoly(mask_depth, [pts_rescaled], 255)
             depth_values = dep_for_depth[mask_depth.astype(bool)]
+            depth_values = depth_values[depth_values > 0]
             if depth_values.size > 0:
-                avg_depth = round(float(np.percentile(depth_values, 40)) * 0.25, 1)
+                avg_depth = float(np.percentile(depth_values, 40))
             else:
-                avg_depth = 1000
+                avg_depth = float("nan")
 
             det_info.append([idx, label, int(x1), int(x2), float(avg_depth)])
         t_depthc = time.time()
